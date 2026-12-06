@@ -1,72 +1,96 @@
+# Master Process (Process Explorer) derleme ve yayın.
+# - PR: yalnız derler ve kurulum dosyasını üretir (yükleme yok).
+# - main'e itme / elle çalıştırma: kurulum + taşınabilir exe üretir ve mastertool.download'a yükler
+#   (POST /api/mp/releases; depo secret'ı PROCESSEXPLORER_RELEASE_KEY = sunucudaki MASTERPROCESS_RELEASE_KEY).
+#   Sürüm Directory.Build.props içindeki <Version> değeridir; aynı sürüm sunucuda varsa yükleme atlanır.
 name: Build Process Explorer Release
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['ProcessExplorer/**', 'setup.iss', 'Directory.Build.props', '.github/workflows/build-release.yml']
   push:
-    branches:
-      - main
-    paths:
-      - 'ProcessExplorer/**'
-      - 'setup.iss'
+    branches: [main]
+    paths: ['ProcessExplorer/**', 'setup.iss', 'Directory.Build.props', '.github/workflows/build-release.yml']
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Clean
-        run: dotnet clean -c Release
-
-      - name: Build
-        run: dotnet build -c Release
-
-      - name: Verify binary
+      - name: Sürümü oku
+        id: v
+        shell: pwsh
         run: |
-          if (-not (Test-Path "ProcessExplorer\bin\Release\net8.0-windows\ProcessExplorer.exe")) {
-            Write-Error "Binary not found!"
-            exit 1
-          }
-          Write-Host "✓ Binary created successfully"
+          $v = ([xml](Get-Content Directory.Build.props)).Project.PropertyGroup.Version
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Sürüm geçersiz: $v" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Sürüm: $v"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Yayımla (.NET çalışma zamanı dahil, win-x64)
+        shell: pwsh
+        run: |
+          $p = 'ProcessExplorer/ProcessExplorer.csproj'
+          dotnet publish $p -c Release -r win-x64 --self-contained true -p:DebugType=none -o publish/app
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish $p -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o publish/portable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path publish/app/ProcessExplorer.exe)) { throw 'ProcessExplorer.exe üretilmedi' }
+
+      - name: Kurulum dosyası (Inno Setup)
+        shell: pwsh
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+          & $iscc "/DMyAppVersion=$env:V" "/DSourceDir=publish\app" setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item publish/portable/ProcessExplorer.exe "dist/Master-Process-Portable-$env:V.exe"
+          Get-ChildItem dist/*.exe | ForEach-Object { '{0}  {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: ProcessExplorer-Release
-          path: ProcessExplorer/bin/Release/net8.0-windows/
+          name: Master-Process-${{ steps.v.outputs.version }}
+          path: dist/Master-Process-*.exe
           retention-days: 30
 
-      - name: Upload to mastertool.download
-        if: secrets.PROCESSEXPLORER_RELEASE_KEY != ''
+      - name: mastertool.download'a yükle
+        if: github.event_name != 'pull_request'
+        shell: pwsh
         env:
           RELEASE_KEY: ${{ secrets.PROCESSEXPLORER_RELEASE_KEY }}
+          V: ${{ steps.v.outputs.version }}
         run: |
-          $exe = "ProcessExplorer\bin\Release\net8.0-windows\ProcessExplorer.exe"
-          if (Test-Path $exe) {
-            Write-Host "✓ Found: $exe" -ForegroundColor Green
-            $size = [math]::Round((Get-Item $exe).Length/1MB, 2)
-            Write-Host "Size: $size MB" -ForegroundColor Cyan
-
-            try {
-              $response = Invoke-WebRequest `
-                -Uri "https://mastertool.download/api/pe/releases/upload" `
-                -Method POST `
-                -Headers @{"X-Release-Key" = $env:RELEASE_KEY} `
-                -Form @{file = Get-Item $exe} `
-                -StatusCodeVariable "statusCode"
-
-              Write-Host "✓ Upload successful! Status: $statusCode" -ForegroundColor Green
-            } catch {
-              Write-Host "✗ Upload error: $($_.Exception.Message)" -ForegroundColor Red
-              Write-Host "Response: $($_.Exception.Response.StatusCode)" -ForegroundColor Yellow
+          if (-not $env:RELEASE_KEY) { Write-Host '::warning::PROCESSEXPLORER_RELEASE_KEY tanımlı değil; yükleme atlandı.'; exit 0 }
+          $api = "https://mastertool.download/api/mp/releases/$env:V"
+          $part = 80MB
+          function Send($kind, $path) {
+            $name = Split-Path $path -Leaf
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $parts = [Math]::Max(1, [Math]::Ceiling($bytes.Length / $part))
+            for ($i = 0; $i -lt $parts; $i++) {
+              $len = [Math]::Min($part, $bytes.Length - $i * $part)
+              $tmp = Join-Path $env:RUNNER_TEMP "part.bin"
+              $fs = [IO.File]::Create($tmp); $fs.Write($bytes, $i * $part, $len); $fs.Close()
+              $code = curl.exe -sS -o resp.json -w '%{http_code}' -X POST "$api/$kind" -H "X-Release-Key: $env:RELEASE_KEY" `
+                -F "file=@$tmp;filename=$name" -F "part=$i" -F "parts=$parts" -F "filename=$name" -F "notes=Master Process $env:V"
+              Write-Host "  $kind parça $($i + 1)/$parts → HTTP $code $(Get-Content resp.json -Raw)"
+              if ($code -notin '200', '201') { return $code }
             }
-          } else {
-            Write-Host "✗ File not found: $exe" -ForegroundColor Red
-            exit 1
+            return '200'
           }
+          $c = Send 'setup' "dist/Master-Process-Setup-$env:V.exe"
+          if ($c -eq '409') { Write-Host "::notice::mastertool.download'da $env:V zaten var; yükleme atlandı. Yeni sürüm için Directory.Build.props içindeki <Version> değerini artırın."; exit 0 }
+          if ($c -ne '200') { Write-Host "::error::Kurulum dosyası yüklenemedi (HTTP $c)"; exit 1 }
+          $c = Send 'portable' "dist/Master-Process-Portable-$env:V.exe"
+          if ($c -ne '200') { Write-Host "::error::Taşınabilir dosya yüklenemedi (HTTP $c)"; exit 1 }
+          Write-Host "Master Process $env:V mastertool.download'a yüklendi."
